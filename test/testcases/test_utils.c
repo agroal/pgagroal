@@ -28,6 +28,7 @@
  */
 #include <pgagroal.h>
 #include <mctf.h>
+#include <utf8.h>
 #include <message.h>
 #include <utils.h>
 
@@ -360,6 +361,20 @@ cleanup:
    MCTF_FINISH();
 }
 
+MCTF_TEST_NEGATIVE(test_utf8_null_inputs)
+{
+   MCTF_ASSERT(pgagroal_utf8_char_length(NULL, 5) == (size_t)-1, cleanup,
+               "pgagroal_utf8_char_length(NULL, 5) should return (size_t)-1");
+   MCTF_ASSERT(pgagroal_utf8_char_length(NULL, 0) == (size_t)-1, cleanup,
+               "pgagroal_utf8_char_length(NULL, 0) should return (size_t)-1");
+   MCTF_ASSERT(!pgagroal_is_ascii(NULL, 5), cleanup,
+               "pgagroal_is_ascii(NULL, 5) should return false");
+   MCTF_ASSERT(!pgagroal_is_ascii(NULL, 0), cleanup,
+               "pgagroal_is_ascii(NULL, 0) should return false");
+
+cleanup:
+   MCTF_FINISH();
+}
 MCTF_TEST(test_utils_kill_pid_signals_child)
 {
    int status = 0;
