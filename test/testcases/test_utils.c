@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -618,5 +619,93 @@ MCTF_TEST(test_utils_resolve_path)
 cleanup:
    unsetenv("PGAGROAL_TEST_VAR");
    free(resolved);
+   MCTF_FINISH();
+}
+
+static int
+get_password_from_stdin(char* input, size_t input_length, char** first, char** second)
+{
+   FILE* f = NULL;
+   int saved = -1;
+   int ret = 1;
+
+   *first = NULL;
+   *second = NULL;
+
+   f = tmpfile();
+   if (f == NULL || fwrite(input, 1, input_length, f) != input_length || fflush(f) != 0)
+   {
+      goto done;
+   }
+   rewind(f);
+
+   saved = dup(STDIN_FILENO);
+   if (saved < 0 || dup2(fileno(f), STDIN_FILENO) < 0)
+   {
+      goto done;
+   }
+   clearerr(stdin);
+
+   *first = pgagroal_get_password();
+   *second = pgagroal_get_password();
+
+   while (getchar() != EOF)
+   {
+   }
+   clearerr(stdin);
+   ret = 0;
+
+done:
+   if (saved >= 0)
+   {
+      dup2(saved, STDIN_FILENO);
+      close(saved);
+   }
+   if (f != NULL)
+   {
+      fclose(f);
+   }
+   return ret;
+}
+
+MCTF_TEST(test_utils_get_password_line_length)
+{
+   size_t lengths[] = {MAX_PASSWORD_LENGTH - 1, MAX_PASSWORD_LENGTH, MAX_PASSWORD_LENGTH + 100};
+   char* input = NULL;
+   char* first = NULL;
+   char* second = NULL;
+
+   input = malloc(MAX_PASSWORD_LENGTH + 100 + 4);
+   MCTF_ASSERT_PTR_NONNULL(input, cleanup, "malloc failed");
+
+   for (size_t n = 0; n < sizeof(lengths) / sizeof(lengths[0]); n++)
+   {
+      memset(input, 'a', lengths[n]);
+      memcpy(input + lengths[n], "\nok\n", 4);
+
+      MCTF_ASSERT_INT_EQ(get_password_from_stdin(input, lengths[n] + 4, &first, &second), 0, cleanup, "stdin redirect failed");
+      MCTF_ASSERT_PTR_NONNULL(first, cleanup, "first password must not be NULL");
+      MCTF_ASSERT_PTR_NONNULL(second, cleanup, "second password must not be NULL");
+
+      if (lengths[n] < MAX_PASSWORD_LENGTH)
+      {
+         MCTF_ASSERT(strlen(first) == lengths[n], cleanup, "%zu byte line read as %zu bytes", lengths[n], strlen(first));
+      }
+      else
+      {
+         MCTF_ASSERT(strlen(first) >= MAX_PASSWORD_LENGTH, cleanup, "%zu byte line read as %zu bytes, callers cannot reject it", lengths[n], strlen(first));
+      }
+      MCTF_ASSERT_STR_EQ(second, "ok", cleanup, "next read after a %zu byte line must be the next line", lengths[n]);
+
+      free(first);
+      first = NULL;
+      free(second);
+      second = NULL;
+   }
+
+cleanup:
+   free(first);
+   free(second);
+   free(input);
    MCTF_FINISH();
 }
