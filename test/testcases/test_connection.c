@@ -30,9 +30,17 @@
 #include <tsclient.h>
 #include <mctf.h>
 #include <network.h>
+#include <shmem.h>
 
 #include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+static int listen_unix_socket(const char* path);
 
 // simple
 MCTF_TEST(test_pgagroal_connection)
@@ -94,4 +102,95 @@ cleanup:
       close(fd);
    }
    MCTF_FINISH();
+}
+
+MCTF_TEST(test_connect_unix_socket_paths)
+{
+   /* A server socket is named after the port of the server, while the sockets
+    * of pgagroal itself are named after the port of pgagroal. */
+   char directory[] = "/tmp/pgagroal_uds_XXXXXX";
+   char server_path[MISC_LENGTH] = {0};
+   char own_path[MISC_LENGTH] = {0};
+   char* created = NULL;
+   int server_listen = -1;
+   int own_listen = -1;
+   int fd = -1;
+   void* saved_shmem = shmem;
+   struct main_configuration* config = NULL;
+
+   config = calloc(1, sizeof(struct main_configuration));
+   MCTF_ASSERT_PTR_NONNULL(config, cleanup, "failed to allocate the configuration");
+   config->common.port = 2345;
+   shmem = config;
+
+   created = mkdtemp(directory);
+   MCTF_ASSERT_PTR_NONNULL(created, cleanup, "failed to create the socket directory");
+   snprintf(server_path, sizeof(server_path), "%s/.s.PGSQL.5432", directory);
+   snprintf(own_path, sizeof(own_path), "%s/%s.2345", directory, MAIN_UDS);
+
+   server_listen = listen_unix_socket(server_path);
+   MCTF_ASSERT(server_listen >= 0, cleanup, "failed to listen on the server socket");
+   MCTF_ASSERT_INT_EQ(pgagroal_connect_server_unix_socket(directory, 5432, &fd), 0, cleanup,
+                      "the server socket must be reached at .s.PGSQL.5432");
+   close(fd);
+   fd = -1;
+
+   own_listen = listen_unix_socket(own_path);
+   MCTF_ASSERT(own_listen >= 0, cleanup, "failed to listen on the pgagroal socket");
+   MCTF_ASSERT_INT_EQ(pgagroal_connect_unix_socket(directory, MAIN_UDS, &fd), 0, cleanup,
+                      "the pgagroal socket must be reached with the pgagroal port appended");
+   close(fd);
+   fd = -1;
+
+   MCTF_ASSERT(pgagroal_connect_server_unix_socket(directory, 5433, &fd) != 0, cleanup,
+               "connecting to a missing server socket must fail");
+   MCTF_ASSERT_INT_EQ(fd, -1, cleanup, "fd must be reset to -1 on failure");
+
+cleanup:
+   shmem = saved_shmem;
+   if (fd >= 0)
+   {
+      close(fd);
+   }
+   if (server_listen >= 0)
+   {
+      close(server_listen);
+      unlink(server_path);
+   }
+   if (own_listen >= 0)
+   {
+      close(own_listen);
+      unlink(own_path);
+   }
+   if (created != NULL)
+   {
+      rmdir(directory);
+   }
+   free(config);
+   MCTF_FINISH();
+}
+
+static int
+listen_unix_socket(const char* path)
+{
+   int fd = -1;
+   struct sockaddr_un addr;
+
+   fd = socket(AF_UNIX, SOCK_STREAM, 0);
+   if (fd < 0)
+   {
+      return -1;
+   }
+
+   memset(&addr, 0, sizeof(addr));
+   addr.sun_family = AF_UNIX;
+   strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+
+   if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 1) != 0)
+   {
+      close(fd);
+      return -1;
+   }
+
+   return fd;
 }
