@@ -170,9 +170,9 @@ struct pgagroal_message_state
    /* First PARSE_BUFFER_LIMIT bytes of the message under construction
     * (all of it when the message fits), so callbacks operate on
     * contiguous data */
-   char msg_buffer[PARSE_BUFFER_LIMIT];
-   int msg_buffer_len;
-   int msg_target_len;
+   char msg_buffer[PARSE_BUFFER_LIMIT]; /**< The message buffer */
+   int msg_buffer_len;                  /**< The message buffer length */
+   int msg_target_len;                  /**< The target length */
 };
 
 /**

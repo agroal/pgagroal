@@ -98,6 +98,39 @@ jobs:
             net-tools procps-ng \
             util-linux sudo which
 
+      # The documentation environment is detected by CMakeLists.txt, so the
+      # dependencies must be in place before cmake runs. Only one matrix entry
+      # builds the documentation.
+      - name: Install Documentation Dependencies
+        if: matrix.compiler == 'gcc' && matrix.build_type == 'Release'
+        run: |
+          dnf -y install \
+            pandoc wget xz \
+            texlive-scheme-basic texlive-xetex texlive-collection-fontsrecommended \
+            'tex(footnote.sty)' 'tex(mdframed.sty)' 'tex(titling.sty)' \
+            'tex(csquotes.sty)' 'tex(zref-abspage.sty)' 'tex(needspace.sty)' \
+            doxygen graphviz
+
+          # LaTeX packages not available as RPMs on EL-10
+          TEXMF=$(kpsewhich -var-value TEXMFLOCAL)
+          TL=https://ftp.math.utah.edu/pub/tex/historic/systems/texlive
+          mkdir -p "$TEXMF"
+          for p in fvextra footnotebackref footnotehyper hardwrap ly1 sourcecodepro selnolig; do
+            wget -q -O - $TL/2024/tlnet-final/archive/$p.tar.xz | tar -xJ -C "$TEXMF"
+          done
+          # pagecolor from TeX Live 2024 needs a newer LaTeX format than EL-10 has
+          wget -q -O - $TL/2023/tlnet-final/archive/pagecolor.tar.xz | tar -xJ -C "$TEXMF"
+          # sourcesans was added after TeX Live 2024
+          wget -q -O - https://mirrors.ctan.org/systems/texlive/tlnet/archive/sourcesans.tar.xz | tar -xJ -C "$TEXMF"
+          rm -rf "$TEXMF/tlpkg"
+          mktexlsr
+
+          # Eisvogel template
+          PANDOC_DATA_DIR=$(pandoc --version | sed -n 's/^\(Default \)\{0,1\}[Uu]ser data directory: \([^ ]*\).*/\2/p')
+          mkdir -p "$PANDOC_DATA_DIR/templates"
+          wget -q -O - https://github.com/Wandmalfarbe/pandoc-latex-template/releases/download/v3.5.1/Eisvogel-3.5.1.tar.gz | tar -xz -C /tmp
+          cp /tmp/Eisvogel-3.5.1/eisvogel.latex "$PANDOC_DATA_DIR/templates/"
+
       - name: Mark workspace as safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
@@ -126,8 +159,28 @@ jobs:
             export CC=/usr/bin/clang
           fi
 
-          cmake -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DDOCS=FALSE ..
-           make -j$(nproc)
+          if [ "${{ matrix.compiler }}" = "gcc" ] && [ "${{ matrix.build_type }}" = "Release" ]; then
+            set -o pipefail
+            cmake -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} .. 2>&1 | tee cmake.log
+            if grep -q "The documentation will be skipped" cmake.log; then
+              echo "Documentation dependencies are missing"
+              exit 1
+            fi
+          else
+            cmake -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DDOCS=FALSE ..
+          fi
+          make -j$(nproc)
+
+      - name: Upload Documentation
+        if: matrix.compiler == 'gcc' && matrix.build_type == 'Release'
+        uses: actions/upload-artifact@v5
+        with:
+          name: documentation
+          path: |
+            build/doc/pgagroal-en.pdf
+            build/doc/pgagroal-en.html
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Create test user
         run: |
