@@ -2530,9 +2530,17 @@ pgagroal_time_format(pgagroal_time_t t, enum pgagroal_time_format_t fmt, char** 
       /* Format as ISO 8601 UTC timestamp */
       time_t secs = (time_t)t.s;
       struct tm tm_buf;
+      char rest[32];
 
-      gmtime_r(&secs, &tm_buf);
-      strftime(str, 48, "%Y-%m-%dT%H:%M:%SZ", &tm_buf);
+      if (gmtime_r(&secs, &tm_buf) == NULL)
+      {
+         free(str);
+         return 1;
+      }
+
+      memset(rest, 0, sizeof(rest));
+      strftime(rest, sizeof(rest), "-%m-%dT%H:%M:%SZ", &tm_buf);
+      snprintf(str, 64, "%04d%s", tm_buf.tm_year + 1900, rest);
    }
    else
    {
