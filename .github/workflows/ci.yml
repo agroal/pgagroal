@@ -72,6 +72,8 @@ jobs:
       image: rockylinux/rockylinux:10
       options: --security-opt seccomp=unconfined
     timeout-minutes: 30
+    env:
+      DOC_CACHE_KEY: doc-cache-texlive2024-eisvogel3.5.1-v1
     strategy:
       matrix:
         compiler: [gcc, clang]
@@ -101,35 +103,93 @@ jobs:
       # The documentation environment is detected by CMakeLists.txt, so the
       # dependencies must be in place before cmake runs. Only one matrix entry
       # builds the documentation.
+      #
+      # The TeX Live packages and the Eisvogel template are downloaded once and
+      # kept in the GitHub cache. Change DOC_CACHE_KEY when the list changes.
+      - name: Restore Documentation Cache
+        if: matrix.compiler == 'gcc' && matrix.build_type == 'Release'
+        id: doc-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/doc-cache
+          key: ${{ env.DOC_CACHE_KEY }}
+
       - name: Install Documentation Dependencies
         if: matrix.compiler == 'gcc' && matrix.build_type == 'Release'
+        timeout-minutes: 15
         run: |
           dnf -y install \
-            pandoc wget xz \
+            pandoc xz \
             texlive-scheme-basic texlive-xetex texlive-collection-fontsrecommended \
             'tex(footnote.sty)' 'tex(mdframed.sty)' 'tex(titling.sty)' \
             'tex(csquotes.sty)' 'tex(zref-abspage.sty)' 'tex(needspace.sty)' \
             doxygen graphviz
 
+          # Unpack an archive from /tmp/doc-cache into a directory. When it isn't
+          # in the cache, download it: each URL is tried with retries, and the
+          # next URL is used when it fails
+          fetch() {
+            local dir="$1"
+            local file
+            file="/tmp/doc-cache/$(basename "$2")"
+            shift
+            mkdir -p /tmp/doc-cache
+            if [ -f "$file" ] && ! tar -tf "$file" > /dev/null 2>&1; then
+              echo "Bad archive in the cache: $file"
+              rm -f "$file"
+            fi
+            if [ ! -f "$file" ]; then
+              for url in "$@"; do
+                if curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 \
+                     --connect-timeout 30 --speed-limit 1000 --speed-time 30 --max-time 300 \
+                     -o "$file.part" "$url" && tar -tf "$file.part" > /dev/null; then
+                  mv "$file.part" "$file"
+                  break
+                fi
+                echo "Download failed: $url"
+                rm -f "$file.part"
+              done
+            fi
+            if [ ! -f "$file" ]; then
+              echo "Unable to download $(basename "$file")"
+              return 1
+            fi
+            tar -xf "$file" -C "$dir"
+          }
+
           # LaTeX packages not available as RPMs on EL-10
           TEXMF=$(kpsewhich -var-value TEXMFLOCAL)
-          TL=https://ftp.math.utah.edu/pub/tex/historic/systems/texlive
           mkdir -p "$TEXMF"
+          historic() {
+            fetch "$TEXMF" \
+              "https://ftp.math.utah.edu/pub/tex/historic/systems/texlive/$1/tlnet-final/archive/$2.tar.xz" \
+              "https://ftp.tu-chemnitz.de/pub/tug/historic/systems/texlive/$1/tlnet-final/archive/$2.tar.xz"
+          }
           for p in fvextra footnotebackref footnotehyper hardwrap ly1 sourcecodepro selnolig; do
-            wget -q -O - $TL/2024/tlnet-final/archive/$p.tar.xz | tar -xJ -C "$TEXMF"
+            historic 2024 "$p"
           done
           # pagecolor from TeX Live 2024 needs a newer LaTeX format than EL-10 has
-          wget -q -O - $TL/2023/tlnet-final/archive/pagecolor.tar.xz | tar -xJ -C "$TEXMF"
+          historic 2023 pagecolor
           # sourcesans was added after TeX Live 2024
-          wget -q -O - https://mirrors.ctan.org/systems/texlive/tlnet/archive/sourcesans.tar.xz | tar -xJ -C "$TEXMF"
+          fetch "$TEXMF" \
+            https://mirrors.ctan.org/systems/texlive/tlnet/archive/sourcesans.tar.xz \
+            https://ctan.math.illinois.edu/systems/texlive/tlnet/archive/sourcesans.tar.xz
           rm -rf "$TEXMF/tlpkg"
           mktexlsr
 
           # Eisvogel template
           PANDOC_DATA_DIR=$(pandoc --version | sed -n 's/^\(Default \)\{0,1\}[Uu]ser data directory: \([^ ]*\).*/\2/p')
           mkdir -p "$PANDOC_DATA_DIR/templates"
-          wget -q -O - https://github.com/Wandmalfarbe/pandoc-latex-template/releases/download/v3.5.1/Eisvogel-3.5.1.tar.gz | tar -xz -C /tmp
+          fetch /tmp https://github.com/Wandmalfarbe/pandoc-latex-template/releases/download/v3.5.1/Eisvogel-3.5.1.tar.gz
           cp /tmp/Eisvogel-3.5.1/eisvogel.latex "$PANDOC_DATA_DIR/templates/"
+
+      # Saved right away, so a later failure in the job doesn't lose it
+      - name: Save Documentation Cache
+        if: matrix.compiler == 'gcc' && matrix.build_type == 'Release' && steps.doc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: /tmp/doc-cache
+          key: ${{ env.DOC_CACHE_KEY }}
 
       - name: Mark workspace as safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
