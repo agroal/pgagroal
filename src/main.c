@@ -2597,6 +2597,9 @@ accept_transfer_cb(struct io_watcher* watcher)
       pgagroal_log_debug("pgagroal: Transfer client done: PID %d", (int)pid);
    }
 
+   /* With io_uring a process forked in between can hold a copy of client_fd, and
+    * then close() alone doesn't reach pgagroal_connection_transfer_wait() */
+   shutdown(client_fd, SHUT_WR);
    pgagroal_disconnect(client_fd);
 
    pgagroal_prometheus_self_sockets_sub();
@@ -2605,6 +2608,7 @@ accept_transfer_cb(struct io_watcher* watcher)
 
 error:
 
+   shutdown(client_fd, SHUT_WR);
    pgagroal_disconnect(client_fd);
 
    pgagroal_prometheus_self_sockets_sub();
