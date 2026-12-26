@@ -30,9 +30,22 @@
 #include <tsclient.h>
 #include <mctf.h>
 #include <network.h>
+#include <server.h>
+#include <shmem.h>
+#include <utils.h>
 
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+static int listen_unix_socket(const char* path);
+static void* mock_server(void* arg);
 
 // simple
 MCTF_TEST(test_pgagroal_connection)
@@ -94,4 +107,179 @@ cleanup:
       close(fd);
    }
    MCTF_FINISH();
+}
+
+MCTF_TEST(test_connect_unix_socket_paths)
+{
+   /* A server socket is named after the port of the server, while the sockets
+    * of pgagroal itself are named after the port of pgagroal. */
+   char directory[] = "/tmp/pgagroal_uds_XXXXXX";
+   char server_path[MISC_LENGTH] = {0};
+   char own_path[MISC_LENGTH] = {0};
+   char* created = NULL;
+   int server_listen = -1;
+   int own_listen = -1;
+   int fd = -1;
+   void* saved_shmem = shmem;
+   struct main_configuration* config = NULL;
+
+   config = calloc(1, sizeof(struct main_configuration));
+   MCTF_ASSERT_PTR_NONNULL(config, cleanup, "failed to allocate the configuration");
+   config->common.port = 2345;
+   shmem = config;
+
+   created = mkdtemp(directory);
+   MCTF_ASSERT_PTR_NONNULL(created, cleanup, "failed to create the socket directory");
+   snprintf(server_path, sizeof(server_path), "%s/.s.PGSQL.5432", directory);
+   snprintf(own_path, sizeof(own_path), "%s/%s.2345", directory, MAIN_UDS);
+
+   server_listen = listen_unix_socket(server_path);
+   MCTF_ASSERT(server_listen >= 0, cleanup, "failed to listen on the server socket");
+   MCTF_ASSERT_INT_EQ(pgagroal_connect_server_unix_socket(directory, 5432, &fd), 0, cleanup,
+                      "the server socket must be reached at .s.PGSQL.5432");
+   close(fd);
+   fd = -1;
+
+   own_listen = listen_unix_socket(own_path);
+   MCTF_ASSERT(own_listen >= 0, cleanup, "failed to listen on the pgagroal socket");
+   MCTF_ASSERT_INT_EQ(pgagroal_connect_unix_socket(directory, MAIN_UDS, &fd), 0, cleanup,
+                      "the pgagroal socket must be reached with the pgagroal port appended");
+   close(fd);
+   fd = -1;
+
+   MCTF_ASSERT(pgagroal_connect_server_unix_socket(directory, 5433, &fd) != 0, cleanup,
+               "connecting to a missing server socket must fail");
+   MCTF_ASSERT_INT_EQ(fd, -1, cleanup, "fd must be reset to -1 on failure");
+
+cleanup:
+   shmem = saved_shmem;
+   if (fd >= 0)
+   {
+      close(fd);
+   }
+   if (server_listen >= 0)
+   {
+      close(server_listen);
+      unlink(server_path);
+   }
+   if (own_listen >= 0)
+   {
+      close(own_listen);
+      unlink(own_path);
+   }
+   if (created != NULL)
+   {
+      rmdir(directory);
+   }
+   free(config);
+   MCTF_FINISH();
+}
+
+/* The health check and the startup validation use this to query a server */
+MCTF_TEST(test_server_query_execute_unix_socket)
+{
+   char directory[] = "/tmp/pgagroal_uds_XXXXXX";
+   char path[MISC_LENGTH] = {0};
+   char* created = NULL;
+   int listen_fd = -1;
+   int fd = -1;
+   int auth_type = HEALTH_CHECK_AUTH_UNKNOWN;
+   bool started = false;
+   pthread_t thread;
+   void* saved_shmem = shmem;
+   struct main_configuration* config = NULL;
+
+   config = calloc(1, sizeof(struct main_configuration));
+   MCTF_ASSERT_PTR_NONNULL(config, cleanup, "failed to allocate the configuration");
+
+   created = mkdtemp(directory);
+   MCTF_ASSERT_PTR_NONNULL(created, cleanup, "failed to create the socket directory");
+   snprintf(path, sizeof(path), "%s/.s.PGSQL.5432", directory);
+   snprintf(config->servers[0].host, sizeof(config->servers[0].host), "%s", directory);
+   config->servers[0].port = 5432;
+   config->number_of_servers = 1;
+   shmem = config;
+
+   listen_fd = listen_unix_socket(path);
+   MCTF_ASSERT(listen_fd >= 0, cleanup, "failed to listen on the server socket");
+   started = pthread_create(&thread, NULL, mock_server, &listen_fd) == 0;
+   MCTF_ASSERT(started, cleanup, "failed to start the server");
+
+   MCTF_ASSERT_INT_EQ(pgagroal_server_query_execute(0, "user", "database", "SELECT 1", 2, &auth_type, &fd), 0, cleanup,
+                      "the query must be sent through the server socket");
+   MCTF_ASSERT_INT_EQ(auth_type, HEALTH_CHECK_AUTH_TRUST, cleanup, "the server must have answered");
+
+cleanup:
+   shmem = saved_shmem;
+   if (started)
+   {
+      pthread_join(thread, NULL);
+   }
+   if (fd >= 0)
+   {
+      close(fd);
+   }
+   if (listen_fd >= 0)
+   {
+      close(listen_fd);
+      unlink(path);
+   }
+   if (created != NULL)
+   {
+      rmdir(directory);
+   }
+   free(config);
+   MCTF_FINISH();
+}
+
+static int
+listen_unix_socket(const char* path)
+{
+   int fd = -1;
+   struct sockaddr_un addr;
+
+   fd = socket(AF_UNIX, SOCK_STREAM, 0);
+   if (fd < 0)
+   {
+      return -1;
+   }
+
+   memset(&addr, 0, sizeof(addr));
+   addr.sun_family = AF_UNIX;
+   pgagroal_snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+
+   if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 1) != 0)
+   {
+      close(fd);
+      return -1;
+   }
+
+   return fd;
+}
+
+static void*
+mock_server(void* arg)
+{
+   /* AuthenticationOk and ReadyForQuery */
+   const char reply[] = {'R', 0, 0, 0, 8, 0, 0, 0, 0, 'Z', 0, 0, 0, 5, 'I'};
+   char buf[1024];
+   int fd = -1;
+   struct pollfd pfd = {.fd = *(int*)arg, .events = POLLIN};
+
+   if (poll(&pfd, 1, 2000) == 1)
+   {
+      fd = accept(pfd.fd, NULL, NULL);
+   }
+
+   if (fd >= 0)
+   {
+      /* Answer the startup message, and wait for the query */
+      if (recv(fd, buf, sizeof(buf), 0) > 0 && send(fd, reply, sizeof(reply), 0) == sizeof(reply))
+      {
+         (void)!recv(fd, buf, sizeof(buf), 0);
+      }
+      close(fd);
+   }
+
+   return NULL;
 }
