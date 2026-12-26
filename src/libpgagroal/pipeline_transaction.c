@@ -78,6 +78,7 @@ static int fds[MAX_NUMBER_OF_CONNECTIONS];
 static bool saw_x = false;
 static struct io_watcher io_mgt;
 static struct worker_io server_io;
+static struct worker_io* client_io_ptr = NULL;
 static bool io_watcher_active = false;
 static bool saw_rfq;
 /* The server hasn't answered the last client message with ReadyForQuery yet */
@@ -117,6 +118,7 @@ transaction_start(struct event_loop* loop, struct worker_io* w)
    config = (struct main_configuration*)shmem;
    saw_rfq = false;
    server_busy = false;
+   client_io_ptr = w;
 
    slot = -1;
    memcpy(&username[0], config->connections[w->slot].username, MAX_USERNAME_LENGTH);
@@ -200,9 +202,13 @@ transaction_stop(struct event_loop* loop, struct worker_io* w)
          pgagroal_return_connection(slot, w->server_ssl, true);
       }
       slot = -1;
+      w->slot = -1;
+      w->server_fd = -1;
+      w->server_ssl = NULL;
    }
 
    shutdown_mgt(loop);
+   client_io_ptr = NULL;
 }
 
 static void
@@ -282,6 +288,7 @@ transaction_client(struct io_watcher* watcher)
       wi->server_fd = config->connections[slot].fd;
       wi->server_ssl = s_ssl;
       wi->slot = slot;
+      client_io_ptr = wi;
 
       pgagroal_event_worker_init(&wi->io, wi->client_fd, wi->server_fd, transaction_client);
 
@@ -491,6 +498,15 @@ transaction_server(struct io_watcher* watcher)
                         pgagroal_tracking_event_slot(TRACKER_TX_RETURN_CONNECTION, slot);
                         pgagroal_kill_connection(slot, wi->server_ssl);
                         slot = -1;
+                        wi->slot = -1;
+                        wi->server_fd = -1;
+                        wi->server_ssl = NULL;
+                        if (client_io_ptr != NULL)
+                        {
+                           client_io_ptr->slot = -1;
+                           client_io_ptr->server_fd = -1;
+                           client_io_ptr->server_ssl = NULL;
+                        }
                         goto return_error;
                   }
                }
@@ -514,6 +530,15 @@ transaction_server(struct io_watcher* watcher)
             }
 
             slot = -1;
+            wi->slot = -1;
+            wi->server_fd = -1;
+            wi->server_ssl = NULL;
+            if (client_io_ptr != NULL)
+            {
+               client_io_ptr->slot = -1;
+               client_io_ptr->server_fd = -1;
+               client_io_ptr->server_ssl = NULL;
+            }
          }
          else
          {
