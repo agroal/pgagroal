@@ -174,6 +174,22 @@ MCTF_TEST(test_configuration_time_format_output)
    free(str);
    str = NULL;
 
+   // Timestamp before epoch
+   t = PGAGROAL_TIME_SEC(-1);
+   ret = pgagroal_time_format(t, FORMAT_TIME_TIMESTAMP, &str);
+   MCTF_ASSERT_INT_EQ(ret, 0, cleanup, "time_format pre-epoch timestamp should return 0");
+   MCTF_ASSERT_STR_EQ(str, "1969-12-31T23:59:59Z", cleanup, "pre-epoch timestamp");
+   free(str);
+   str = NULL;
+
+   // Timestamp before year 1000 must zero-pad the year to 4 digits
+   t = PGAGROAL_TIME_SEC(-30610224001LL);
+   ret = pgagroal_time_format(t, FORMAT_TIME_TIMESTAMP, &str);
+   MCTF_ASSERT_INT_EQ(ret, 0, cleanup, "time_format pre-1000 timestamp should return 0");
+   MCTF_ASSERT_STR_EQ(str, "0999-12-31T23:59:59Z", cleanup, "pre-1000 timestamp");
+   free(str);
+   str = NULL;
+
    // NULL output should return error
    ret = pgagroal_time_format(t, FORMAT_TIME_S, NULL);
    MCTF_ASSERT_INT_EQ(ret, 1, cleanup, "NULL output should return 1");
