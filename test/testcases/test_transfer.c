@@ -156,3 +156,57 @@ cleanup:
    }
    MCTF_FINISH();
 }
+
+/* A process forked while main has a request open must not keep the sender
+ * waiting: the clients below stay silent, so their processes stay around.
+ * They leave without a startup message, which is logged as an error */
+MCTF_TEST_NEGATIVE(test_pgagroal_transfer_closed_after_fork)
+{
+   int client_fd = -1;
+   int clients[4] = {-1, -1, -1, -1};
+   struct pollfd pfd;
+   struct main_configuration* config = (struct main_configuration*)shmem;
+
+   MCTF_ASSERT(config != NULL, cleanup, "no configuration");
+
+   for (int round = 1; round <= 10; round++)
+   {
+      for (int i = 0; i < 4; i++)
+      {
+         MCTF_ASSERT(pgagroal_connect(config->common.host, config->common.port, &clients[i], true, true) == 0,
+                     cleanup, "client connect failed in round %d", round);
+      }
+
+      MCTF_ASSERT(pgagroal_connection_get(&client_fd) == 0, cleanup, "transfer connect failed in round %d", round);
+      MCTF_ASSERT(pgagroal_connection_id_write(client_fd, CONNECTION_RETURN) == 0, cleanup, "id write failed in round %d", round);
+      MCTF_ASSERT(pgagroal_connection_slot_write(client_fd, 0) == 0, cleanup, "slot write failed in round %d", round);
+
+      /* Shorter than authentication_timeout, which ends the clients' processes */
+      pfd.fd = client_fd;
+      pfd.events = POLLIN;
+      pfd.revents = 0;
+      MCTF_ASSERT(poll(&pfd, 1, 2000) == 1, cleanup, "main's close not seen in round %d", round);
+
+      pgagroal_disconnect(client_fd);
+      client_fd = -1;
+      for (int i = 0; i < 4; i++)
+      {
+         pgagroal_disconnect(clients[i]);
+         clients[i] = -1;
+      }
+   }
+
+cleanup:
+   if (client_fd != -1)
+   {
+      pgagroal_disconnect(client_fd);
+   }
+   for (int i = 0; i < 4; i++)
+   {
+      if (clients[i] != -1)
+      {
+         pgagroal_disconnect(clients[i]);
+      }
+   }
+   MCTF_FINISH();
+}
