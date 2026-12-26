@@ -80,8 +80,19 @@ static struct io_watcher io_mgt;
 static struct worker_io server_io;
 static bool io_watcher_active = false;
 static bool saw_rfq;
+#define RFQ_QUEUE_SIZE 256
+
 /* The server hasn't answered the last client message with ReadyForQuery yet */
 static bool server_busy;
+/* FIFO of pending ReadyForQuery ('Q'/'S') and CopyEnd ('C') markers */
+static char rfq_queue[RFQ_QUEUE_SIZE];
+static int rfq_head = 0;
+static int rfq_tail = 0;
+static int rfq_count = 0;
+/* Number of in-flight client requests expecting a ReadyForQuery ('Z') */
+static int pending_rfq = 0;
+/* True while the backend is in COPY IN mode ('G' received, until 'c'/'f'/'Z') */
+static bool in_copy_in = false;
 /* Kind of the last complete server message in the current chunk */
 static char last_server_kind;
 
@@ -117,6 +128,7 @@ transaction_start(struct event_loop* loop, struct worker_io* w)
    config = (struct main_configuration*)shmem;
    saw_rfq = false;
    server_busy = false;
+   pgagroal_transaction_pipeline_rfq_reset();
 
    slot = -1;
    memcpy(&username[0], config->connections[w->slot].username, MAX_USERNAME_LENGTH);
@@ -216,9 +228,127 @@ transaction_periodic(void)
 }
 
 static void
+rfq_push(char tag)
+{
+   if (rfq_count < RFQ_QUEUE_SIZE)
+   {
+      rfq_queue[rfq_tail] = tag;
+      rfq_tail = (rfq_tail + 1) % RFQ_QUEUE_SIZE;
+      rfq_count++;
+   }
+
+   if (tag == 'Q' || tag == 'S')
+   {
+      pending_rfq++;
+   }
+}
+
+static char
+rfq_pop(void)
+{
+   char tag = 0;
+
+   if (rfq_count <= 0)
+   {
+      return 0;
+   }
+
+   tag = rfq_queue[rfq_head];
+   rfq_head = (rfq_head + 1) % RFQ_QUEUE_SIZE;
+   rfq_count--;
+
+   if ((tag == 'Q' || tag == 'S') && pending_rfq > 0)
+   {
+      pending_rfq--;
+   }
+
+   return tag;
+}
+
+void
+pgagroal_transaction_pipeline_rfq_reset(void)
+{
+   rfq_head = 0;
+   rfq_tail = 0;
+   rfq_count = 0;
+   pending_rfq = 0;
+   in_copy_in = false;
+}
+
+void
+pgagroal_transaction_pipeline_client_msg(char kind)
+{
+   if (kind == 'Q' || kind == 'F')
+   {
+      rfq_push('Q');
+   }
+   else if (kind == 'S')
+   {
+      /* PostgreSQL ignores Sync while in COPY IN mode */
+      if (!in_copy_in)
+      {
+         rfq_push('S');
+      }
+   }
+   else if (kind == 'c' || kind == 'f')
+   {
+      in_copy_in = false;
+      rfq_push('C');
+   }
+}
+
+void
+pgagroal_transaction_pipeline_server_msg(char kind)
+{
+   if (kind == 'G')
+   {
+      /* Drop any extended-protocol Syncs queued before CopyDone/CopyFail,
+       * as PostgreSQL ignores them during COPY IN */
+      while (rfq_count > 0 && rfq_queue[rfq_head] == 'S')
+      {
+         rfq_pop();
+      }
+      if (rfq_count > 0 && rfq_queue[rfq_head] == 'C')
+      {
+         /* CopyDone/CopyFail was already sent before CopyInResponse arrived */
+         rfq_pop();
+         in_copy_in = false;
+      }
+      else
+      {
+         in_copy_in = true;
+      }
+   }
+   else if (kind == 'Z')
+   {
+      in_copy_in = false;
+      while (rfq_count > 0 && rfq_queue[rfq_head] == 'C')
+      {
+         rfq_pop();
+      }
+      if (rfq_count > 0)
+      {
+         rfq_pop();
+      }
+      else if (pending_rfq > 0)
+      {
+         pending_rfq--;
+      }
+   }
+}
+
+bool
+pgagroal_transaction_pipeline_can_return(bool saw_rfq_flag, bool in_tx_flag)
+{
+   return saw_rfq_flag && !in_tx_flag && pending_rfq == 0;
+}
+
+static void
 transaction_server_message(char kind, char* msg, int msglen, void* arg)
 {
    last_server_kind = kind;
+
+   pgagroal_transaction_pipeline_server_msg(kind);
 
    pgagroal_pipeline_server_rfq(kind, msg, msglen, arg);
 }
@@ -241,6 +371,8 @@ transaction_client_message(char kind, char* msg, int msglen __attribute__((unuse
          }
       }
    }
+
+   pgagroal_transaction_pipeline_client_msg(kind);
 
    /* The Q and E message tell us the execute of the simple query and the prepared statement */
    if (kind == 'Q' || kind == 'E')
@@ -277,6 +409,7 @@ transaction_client(struct io_watcher* watcher)
 
       memset(&server_message_state, 0, sizeof(server_message_state));
       server_busy = false;
+      pgagroal_transaction_pipeline_rfq_reset();
 
       /* pgagroal_get_connection() made connections[slot].fd ours */
       wi->server_fd = config->connections[slot].fd;
@@ -440,8 +573,8 @@ transaction_server(struct io_watcher* watcher)
                              transaction_server_message,
                              &pipeline_server_state);
 
-      /* The server is done when the chunk ends with a complete ReadyForQuery */
-      if (last_server_kind == 'Z' && server_message_state.header_len == 0)
+      /* The server is done when the chunk ends with a complete ReadyForQuery and no requests remain in flight */
+      if (last_server_kind == 'Z' && server_message_state.header_len == 0 && pending_rfq == 0)
       {
          server_busy = false;
       }
@@ -454,7 +587,7 @@ transaction_server(struct io_watcher* watcher)
       }
 
       /* Check for ReadyForQuery message (Z) to detect transaction completion */
-      if (saw_rfq && !in_tx && slot != -1)
+      if (pgagroal_transaction_pipeline_can_return(saw_rfq, in_tx) && slot != -1)
       {
          /* Transaction completed - stop I/O watcher immediately if still active */
          if (io_watcher_active)

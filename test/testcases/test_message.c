@@ -28,6 +28,7 @@
  */
 #include <pgagroal.h>
 #include <message.h>
+#include <pipeline.h>
 #include <utils.h>
 #include <mctf.h>
 
@@ -477,5 +478,303 @@ MCTF_TEST(test_message_malloc_alignment)
 
 cleanup:
    free(msg);
+   MCTF_FINISH();
+}
+
+struct pipeline_rfq_ctx
+{
+   bool in_tx;
+   bool saw_rfq;
+   int return_points;
+};
+
+static void
+pipeline_client_cb(char kind, char* msg __attribute__((unused)), int msglen __attribute__((unused)), void* arg __attribute__((unused)))
+{
+   pgagroal_transaction_pipeline_client_msg(kind);
+}
+
+static void
+pipeline_server_cb(char kind, char* msg, int msglen, void* arg)
+{
+   struct pipeline_rfq_ctx* ctx = (struct pipeline_rfq_ctx*)arg;
+   struct pipeline_server_state state = {&ctx->in_tx, &ctx->saw_rfq, NULL};
+
+   pgagroal_transaction_pipeline_server_msg(kind);
+   pgagroal_pipeline_server_rfq(kind, msg, msglen, &state);
+}
+
+/* Pipelined requests (two 'Q' or 'S' messages before the first 'Z') must keep
+ * pending_rfq > 0 on the first ReadyForQuery('I') and only allow returning
+ * the backend once all pipelined ReadyForQuery responses arrive (#1191). */
+MCTF_TEST(test_message_pipelined_rfq)
+{
+   static char client_buf[128];
+   static char server_buf[128];
+   struct pgagroal_message_state client_state;
+   struct pgagroal_message_state server_state;
+   struct pipeline_rfq_ctx ctx;
+   int clen = 0;
+   int slen = 0;
+
+   memset(&client_state, 0, sizeof(client_state));
+   memset(&server_state, 0, sizeof(server_state));
+   memset(&ctx, 0, sizeof(ctx));
+   pgagroal_transaction_pipeline_rfq_reset();
+
+   clen = append_message(client_buf, clen, 'Q', "SELECT 1", 9);
+   clen = append_message(client_buf, clen, 'Q', "SELECT 2", 9);
+   pgagroal_parse_message(&client_state, client_buf, clen, pipeline_client_cb, &ctx);
+
+   /* First response chunk ends with ReadyForQuery('I') */
+   slen = append_message(server_buf, 0, 'C', "SELECT 1", 9);
+   slen = append_message(server_buf, slen, 'Z', "I", 1);
+   ctx.saw_rfq = false;
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+   if (pgagroal_transaction_pipeline_can_return(ctx.saw_rfq, ctx.in_tx))
+   {
+      ctx.return_points++;
+   }
+   MCTF_ASSERT(ctx.return_points == 0, cleanup, "backend must not be returned after first ReadyForQuery");
+
+   /* Second response chunk ends with ReadyForQuery('I') */
+   slen = append_message(server_buf, 0, 'C', "SELECT 2", 9);
+   slen = append_message(server_buf, slen, 'Z', "I", 1);
+   ctx.saw_rfq = false;
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+   if (pgagroal_transaction_pipeline_can_return(ctx.saw_rfq, ctx.in_tx))
+   {
+      ctx.return_points++;
+   }
+   MCTF_ASSERT(ctx.return_points == 1, cleanup, "backend must be returned once after second ReadyForQuery");
+
+cleanup:
+   pgagroal_transaction_pipeline_rfq_reset();
+   MCTF_FINISH();
+}
+
+/* Extended-protocol COPY FROM STDIN sends an initial Sync with Execute,
+ * receives CopyInResponse ('G'), and then sends CopyDone ('c') + a second Sync.
+ * The server ignores the first Sync during COPY IN and sends only one
+ * ReadyForQuery ('Z'), so the backend must still be returned (#1239). */
+MCTF_TEST(test_message_copy_in_extended_sync)
+{
+   static char client_buf[128];
+   static char server_buf[128];
+   struct pgagroal_message_state client_state;
+   struct pgagroal_message_state server_state;
+   struct pipeline_rfq_ctx ctx;
+   int clen = 0;
+   int slen = 0;
+
+   memset(&client_state, 0, sizeof(client_state));
+   memset(&server_state, 0, sizeof(server_state));
+   memset(&ctx, 0, sizeof(ctx));
+   pgagroal_transaction_pipeline_rfq_reset();
+
+   /* Client sends Parse, Bind, Execute, Sync (#1) */
+   clen = append_message(client_buf, clen, 'P', "s", 2);
+   clen = append_message(client_buf, clen, 'B', "p", 2);
+   clen = append_message(client_buf, clen, 'E', "p", 2);
+   clen = append_message(client_buf, clen, 'S', "", 0);
+   pgagroal_parse_message(&client_state, client_buf, clen, pipeline_client_cb, &ctx);
+
+   /* Server responds with CopyInResponse ('G') */
+   slen = append_message(server_buf, 0, 'G', "\x00\x00\x01\x00\x00", 5);
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+   MCTF_ASSERT(!pgagroal_transaction_pipeline_can_return(ctx.saw_rfq, ctx.in_tx), cleanup,
+               "backend must not be returned on CopyInResponse");
+
+   /* Client sends CopyData, CopyDone ('c'), and Sync (#2) */
+   clen = 0;
+   clen = append_message(client_buf, clen, 'd', "a\n", 2);
+   clen = append_message(client_buf, clen, 'c', "", 0);
+   clen = append_message(client_buf, clen, 'S', "", 0);
+   pgagroal_parse_message(&client_state, client_buf, clen, pipeline_client_cb, &ctx);
+
+   /* Server finishes COPY and sends CommandComplete + a single ReadyForQuery('I') */
+   slen = 0;
+   slen = append_message(server_buf, slen, 'C', "COPY 1", 7);
+   slen = append_message(server_buf, slen, 'Z', "I", 1);
+   ctx.saw_rfq = false;
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+   MCTF_ASSERT(pgagroal_transaction_pipeline_can_return(ctx.saw_rfq, ctx.in_tx), cleanup,
+               "backend must be returned after extended COPY FROM STDIN completes");
+
+cleanup:
+   pgagroal_transaction_pipeline_rfq_reset();
+   MCTF_FINISH();
+}
+
+/* Query + Parse/Bind/Execute(COPY)/Sync in one write, and COPY with two Syncs
+ * before CopyInResponse, must both return the backend once COPY completes. */
+MCTF_TEST(test_message_copy_in_query_and_multi_sync)
+{
+   static char client_buf[256];
+   static char server_buf[128];
+   struct pgagroal_message_state client_state;
+   struct pgagroal_message_state server_state;
+   struct pipeline_rfq_ctx ctx;
+   int clen = 0;
+   int slen = 0;
+
+   /* Case A: Query + Parse/Bind/Execute(COPY)/Sync in one write */
+   memset(&client_state, 0, sizeof(client_state));
+   memset(&server_state, 0, sizeof(server_state));
+   memset(&ctx, 0, sizeof(ctx));
+   pgagroal_transaction_pipeline_rfq_reset();
+
+   clen = append_message(client_buf, clen, 'Q', "SELECT 1", 9);
+   clen = append_message(client_buf, clen, 'P', "s", 2);
+   clen = append_message(client_buf, clen, 'B', "p", 2);
+   clen = append_message(client_buf, clen, 'E', "p", 2);
+   clen = append_message(client_buf, clen, 'S', "", 0);
+   pgagroal_parse_message(&client_state, client_buf, clen, pipeline_client_cb, &ctx);
+
+   /* First Z (for Query) arrives before G */
+   slen = append_message(server_buf, 0, 'C', "SELECT 1", 9);
+   slen = append_message(server_buf, slen, 'Z', "I", 1);
+   ctx.saw_rfq = false;
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+   MCTF_ASSERT(!pgagroal_transaction_pipeline_can_return(ctx.saw_rfq, ctx.in_tx), cleanup,
+               "backend must not be returned while COPY Sync is pending");
+
+   /* CopyInResponse ('G') arrives */
+   slen = append_message(server_buf, 0, 'G', "\x00\x00\x01\x00\x00", 5);
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+
+   /* CopyDone + Sync, then ReadyForQuery('I') */
+   clen = 0;
+   clen = append_message(client_buf, clen, 'c', "", 0);
+   clen = append_message(client_buf, clen, 'S', "", 0);
+   pgagroal_parse_message(&client_state, client_buf, clen, pipeline_client_cb, &ctx);
+
+   slen = append_message(server_buf, 0, 'Z', "I", 1);
+   ctx.saw_rfq = false;
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+   MCTF_ASSERT(pgagroal_transaction_pipeline_can_return(ctx.saw_rfq, ctx.in_tx), cleanup,
+               "backend must be returned after Query + COPY completes");
+
+   /* Case B: COPY with two Syncs before CopyInResponse */
+   memset(&client_state, 0, sizeof(client_state));
+   memset(&server_state, 0, sizeof(server_state));
+   memset(&ctx, 0, sizeof(ctx));
+   pgagroal_transaction_pipeline_rfq_reset();
+
+   clen = 0;
+   clen = append_message(client_buf, clen, 'P', "s", 2);
+   clen = append_message(client_buf, clen, 'B', "p", 2);
+   clen = append_message(client_buf, clen, 'E', "p", 2);
+   clen = append_message(client_buf, clen, 'S', "", 0);
+   clen = append_message(client_buf, clen, 'S', "", 0);
+   pgagroal_parse_message(&client_state, client_buf, clen, pipeline_client_cb, &ctx);
+
+   slen = append_message(server_buf, 0, 'G', "\x00\x00\x01\x00\x00", 5);
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+
+   clen = 0;
+   clen = append_message(client_buf, clen, 'c', "", 0);
+   clen = append_message(client_buf, clen, 'S', "", 0);
+   pgagroal_parse_message(&client_state, client_buf, clen, pipeline_client_cb, &ctx);
+
+   slen = append_message(server_buf, 0, 'Z', "I", 1);
+   ctx.saw_rfq = false;
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+   MCTF_ASSERT(pgagroal_transaction_pipeline_can_return(ctx.saw_rfq, ctx.in_tx), cleanup,
+               "backend must be returned after COPY with two pre-G Syncs completes");
+
+cleanup:
+   pgagroal_transaction_pipeline_rfq_reset();
+   MCTF_FINISH();
+}
+
+/* If CopyDone + Sync are already sent before CopyInResponse ('G') arrives,
+ * in_copy_in must not stay set; and after an error during COPY, Sync + Query
+ * in one write must both be counted. */
+MCTF_TEST(test_message_copy_in_early_done_and_error)
+{
+   static char client_buf[256];
+   static char server_buf[128];
+   struct pgagroal_message_state client_state;
+   struct pgagroal_message_state server_state;
+   struct pipeline_rfq_ctx ctx;
+   int clen = 0;
+   int slen = 0;
+
+   /* Case A: CopyDone + Sync sent before G arrives, followed by another Sync + Query */
+   memset(&client_state, 0, sizeof(client_state));
+   memset(&server_state, 0, sizeof(server_state));
+   memset(&ctx, 0, sizeof(ctx));
+   pgagroal_transaction_pipeline_rfq_reset();
+
+   clen = append_message(client_buf, clen, 'P', "s", 2);
+   clen = append_message(client_buf, clen, 'B', "p", 2);
+   clen = append_message(client_buf, clen, 'E', "p", 2);
+   clen = append_message(client_buf, clen, 'S', "", 0);
+   clen = append_message(client_buf, clen, 'c', "", 0);
+   clen = append_message(client_buf, clen, 'S', "", 0);
+   pgagroal_parse_message(&client_state, client_buf, clen, pipeline_client_cb, &ctx);
+
+   /* G arrives after CopyDone + Sync were already sent */
+   slen = append_message(server_buf, 0, 'G', "\x00\x00\x01\x00\x00", 5);
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+
+   /* Client pipelines another Sync before the first Z arrives */
+   clen = append_message(client_buf, 0, 'S', "", 0);
+   pgagroal_parse_message(&client_state, client_buf, clen, pipeline_client_cb, &ctx);
+
+   /* First Z arrives -> must NOT return backend because second Sync is still pending */
+   slen = append_message(server_buf, 0, 'Z', "I", 1);
+   ctx.saw_rfq = false;
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+   MCTF_ASSERT(!pgagroal_transaction_pipeline_can_return(ctx.saw_rfq, ctx.in_tx), cleanup,
+               "in_copy_in must not stay set after early CopyDone; second Sync must be counted");
+
+   /* Second Z arrives -> now return backend */
+   ctx.saw_rfq = false;
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+   MCTF_ASSERT(pgagroal_transaction_pipeline_can_return(ctx.saw_rfq, ctx.in_tx), cleanup,
+               "backend must be returned after second Sync completes");
+
+   /* Case B: Error during COPY, then Sync + Query in one write */
+   memset(&client_state, 0, sizeof(client_state));
+   memset(&server_state, 0, sizeof(server_state));
+   memset(&ctx, 0, sizeof(ctx));
+   pgagroal_transaction_pipeline_rfq_reset();
+
+   clen = 0;
+   clen = append_message(client_buf, clen, 'P', "s", 2);
+   clen = append_message(client_buf, clen, 'B', "p", 2);
+   clen = append_message(client_buf, clen, 'E', "p", 2);
+   clen = append_message(client_buf, clen, 'S', "", 0);
+   pgagroal_parse_message(&client_state, client_buf, clen, pipeline_client_cb, &ctx);
+
+   slen = append_message(server_buf, 0, 'G', "\x00\x00\x01\x00\x00", 5);
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+
+   /* Server errors out of COPY and sends ReadyForQuery('I') */
+   slen = append_message(server_buf, 0, 'Z', "I", 1);
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+
+   /* Client sends Sync + Query in one write */
+   clen = 0;
+   clen = append_message(client_buf, clen, 'S', "", 0);
+   clen = append_message(client_buf, clen, 'Q', "SELECT 1", 9);
+   pgagroal_parse_message(&client_state, client_buf, clen, pipeline_client_cb, &ctx);
+
+   /* First Z (for Sync) must not return backend while Query is pending */
+   ctx.saw_rfq = false;
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+   MCTF_ASSERT(!pgagroal_transaction_pipeline_can_return(ctx.saw_rfq, ctx.in_tx), cleanup,
+               "Sync after COPY error must be counted before Query");
+
+   /* Second Z (for Query) returns backend */
+   ctx.saw_rfq = false;
+   pgagroal_parse_message(&server_state, server_buf, slen, pipeline_server_cb, &ctx);
+   MCTF_ASSERT(pgagroal_transaction_pipeline_can_return(ctx.saw_rfq, ctx.in_tx), cleanup,
+               "backend must be returned after Query completes");
+
+cleanup:
+   pgagroal_transaction_pipeline_rfq_reset();
    MCTF_FINISH();
 }
