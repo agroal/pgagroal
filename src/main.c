@@ -1751,7 +1751,7 @@ accept_mgt_cb(struct io_watcher* watcher)
       {
          struct json* pyl = NULL;
 
-         shutdown_ports(true);
+         shutdown_ports(false);
 
          pgagroal_json_clone(payload, &pyl);
 
@@ -1975,7 +1975,7 @@ accept_mgt_cb(struct io_watcher* watcher)
       {
          struct json* pyl = NULL;
 
-         shutdown_ports(true);
+         shutdown_ports(false);
 
          pgagroal_json_clone(payload, &pyl);
 
@@ -1999,7 +1999,7 @@ accept_mgt_cb(struct io_watcher* watcher)
       {
          struct json* pyl = NULL;
 
-         shutdown_ports(true);
+         shutdown_ports(false);
 
          pgagroal_json_clone(payload, &pyl);
 
@@ -2209,7 +2209,7 @@ accept_mgt_cb(struct io_watcher* watcher)
       {
          struct json* pyl = NULL;
 
-         shutdown_ports(true);
+         shutdown_ports(false);
 
          pgagroal_json_clone(payload, &pyl);
 
@@ -2232,7 +2232,7 @@ accept_mgt_cb(struct io_watcher* watcher)
       {
          struct json* pyl = NULL;
 
-         shutdown_ports(true);
+         shutdown_ports(false);
 
          pgagroal_json_clone(payload, &pyl);
 
@@ -2255,7 +2255,7 @@ accept_mgt_cb(struct io_watcher* watcher)
       {
          struct json* pyl = NULL;
 
-         shutdown_ports(true);
+         shutdown_ports(false);
 
          pgagroal_json_clone(payload, &pyl);
 
